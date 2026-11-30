@@ -1,8 +1,7 @@
 # CI Pipeline
 
 This document describes the GitHub Actions workflow (`.github/workflows/ci.yml`, workflow name **CI**) that
-validates, converts, tests and deploys the Sigma detection rules. Script details are in
-[`scripts/README.md`](../scripts/README.md).
+validates, converts, tests and deploys the Sigma detection rules.
 
 > Tip: keep this file outside `.github/workflows/`, `rules/`, `scripts/` and `tests/`; those paths trigger the workflow.
 
