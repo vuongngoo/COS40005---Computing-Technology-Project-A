@@ -2,9 +2,7 @@
 
 Python tooling for the **Detection-as-Code** repository: Sigma rules are written in `rules/`,
 validated, converted to Wazuh XML, regression-tested against a labelled corpus, and deployed to a
-Wazuh manager. These scripts are run by the CI workflow (see [`/.github/workflows
-/CI_PIPELINE.md`](../docs/CI_PIPELINE.md))
-but every one of them can also be run locally.
+Wazuh manager. These scripts are run by the CI workflow but every one of them can also be run locally.
 
 ## Overview
 
