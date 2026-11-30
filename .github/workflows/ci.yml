@@ -1,29 +1,32 @@
 name: CI
+
 on:
   push:
     branches: [main]
     paths:
+      - '.github/workflows/**'
       - 'rules/**'
       - 'scripts/**'
       - 'tests/**'
   pull_request:
     paths:
+      - '.github/workflows/**'
       - 'rules/**'
       - 'scripts/**'
       - 'tests/**'
 
 permissions:
   contents: read
+
 jobs:
   # ---------------------------------------------------------------
-  # 1. Checks (runs on every PR and on every push to main)
-  #    This job name ("process-rules") is what you mark as a
-  #    required status check in branch protection.
+  # 1. Checks (runs on every PR and on every push to main).
+  #    The job name ("process-rules") is intended for branch protection.
   # ---------------------------------------------------------------
   process-rules:
     runs-on: ubuntu-latest
     permissions:
-      contents: write   # this job only: lets it push the commit that removes rejected rules
+      contents: write
     steps:
       - uses: actions/checkout@v4
         with:
@@ -38,19 +41,23 @@ jobs:
 
       - name: Find changed rules
         id: changed
+        shell: bash
         run: |
           if [ "${{ github.event_name }}" = "pull_request" ]; then
             BASE="${{ github.event.pull_request.base.sha }}"
           else
             BASE="${{ github.event.before }}"
           fi
+
           if [ "$BASE" = "0000000000000000000000000000000000000000" ]; then
-            FILES=$(ls rules/*.yml 2>/dev/null)
+            FILES=$(find rules -maxdepth 1 -type f \( -name '*.yml' -o -name '*.yaml' \) -print 2>/dev/null | sort || true)
           else
-            # A = added, M = modified; skipping deleted files
-            FILES=$(git diff --name-only --diff-filter=AM "$BASE" "$GITHUB_SHA" -- 'rules/*.yml')
+            # A = added, M = modified; deleted rules are skipped.
+            FILES=$(git diff --name-only --diff-filter=AM "$BASE" "$GITHUB_SHA" -- 'rules/*.yml' 'rules/*.yaml')
           fi
-          echo "Changed rules: $FILES"
+
+          echo "Changed rules:"
+          printf '%s\n' "$FILES"
           {
             echo "files<<EOF"
             echo "$FILES"
@@ -58,17 +65,20 @@ jobs:
             echo "base=$BASE"
           } >> "$GITHUB_OUTPUT"
 
-      - name: Check and convert rules
+      - name: Check changed original rules
         if: steps.changed.outputs.files != ''
         env:
           FILES: ${{ steps.changed.outputs.files }}
           BASE_SHA: ${{ steps.changed.outputs.base }}
-        run: echo "$FILES" | xargs -d '\n' python scripts/process_rules.py --remove-failed
+        shell: bash
+        run: |
+          printf '%s\n' "$FILES" | xargs -d '\n' -r python scripts/process_rules.py --remove-failed
 
-      # Pushes the removal of rejected NEW rules. process_rules.py only deletes on a push to main,
-      # and only rules that are new in this push, so on pull requests this step finds nothing to do.
-      - name: Commit removal of rejected rules
+      # process_rules.py removes only newly-added invalid source rules on a push
+      # to main; on PRs or edits to existing rules, it reports but keeps them.
+      - name: Commit removal of rejected original rules
         if: always() && github.event_name == 'push' && steps.changed.outputs.files != ''
+        shell: bash
         run: |
           if [ -n "$(git status --porcelain -- rules/)" ]; then
             git config user.name  "github-actions[bot]"
@@ -79,34 +89,113 @@ jobs:
             git push origin "HEAD:${{ github.ref_name }}"
           fi
 
-      - name: Convert to Wazuh
+      # AI generation is deliberately restricted to pushes to main. Pull
+      # requests (especially from forks) must never receive the API secret.
+      # A missing key or provider failure is a warning and does not block the
+      # normal detection pipeline.
+      - name: Generate AI rule candidates (one request per changed source rule)
+        if: github.event_name == 'push' && steps.changed.outputs.files != ''
+        env:
+          FILES: ${{ steps.changed.outputs.files }}
+          OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
+          OPENROUTER_MODEL: ${{ vars.OPENROUTER_MODEL }}
+        shell: bash
+        run: |
+          if [ -z "${OPENROUTER_API_KEY:-}" ]; then
+            echo "::warning::OPENROUTER_API_KEY is not configured; skipping AI rule suggestions."
+            exit 0
+          fi
+
+          mkdir -p AI_rules/generated
+          generation_failed=0
+
+          while IFS= read -r rule_file; do
+            [ -n "$rule_file" ] || continue
+            [ -f "$rule_file" ] || continue
+            echo "Generating AI candidates for $rule_file"
+            if python scripts/AI_Rule_Suggesting_Module.py \
+              --input "$rule_file" \
+              --num-rules 3 \
+              --output-dir AI_rules/generated; then
+              :
+            else
+              echo "::warning::AI generation failed for $rule_file; continuing with other rules."
+              generation_failed=1
+            fi
+          done <<< "$FILES"
+
+          if [ "$generation_failed" -ne 0 ]; then
+            echo "::warning::One or more AI suggestion requests failed. Original rule checks remain authoritative."
+          fi
+
+      # Reuse the repository's actual validation logic for generated candidates:
+      # required metadata, UUID, live ATT&CK technique tag, and pySigma parsing.
+      # Valid and rejected candidates are separated for review. Invalid AI output
+      # does not block the original rules pipeline and is never converted/deployed.
+      - name: Validate AI candidates with process_rules.py
+        if: github.event_name == 'push' && steps.changed.outputs.files != ''
+        shell: bash
+        run: |
+          shopt -s nullglob
+          candidates=(AI_rules/generated/*.yml AI_rules/generated/*.yaml)
+          if [ ${#candidates[@]} -eq 0 ]; then
+            echo "No AI candidates to validate."
+            exit 0
+          fi
+
+          mkdir -p AI_rules/validated AI_rules/rejected
+          passed=0
+          rejected=0
+
+          # Validate one candidate at a time so each can be classified correctly.
+          for candidate in "${candidates[@]}"; do
+            echo "Validating $candidate"
+            if python scripts/process_rules.py "$candidate"; then
+              mv "$candidate" AI_rules/validated/
+              passed=$((passed + 1))
+            else
+              mv "$candidate" AI_rules/rejected/
+              rejected=$((rejected + 1))
+            fi
+          done
+
+          echo "AI candidate validation: $passed passed; $rejected rejected."
+          {
+            echo "### AI rule candidate validation"
+            echo "- Passed: $passed"
+            echo "- Rejected: $rejected"
+            echo "- Validated candidates are in AI_rules/validated/."
+            echo "- Rejected candidates are in AI_rules/rejected/."
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Convert changed original rules to Wazuh
         if: steps.changed.outputs.files != ''
         env:
           FILES: ${{ steps.changed.outputs.files }}
-        run: echo "$FILES" | xargs -d '\n' python scripts/convert_wazuh.py
+        shell: bash
+        run: printf '%s\n' "$FILES" | xargs -d '\n' -r python scripts/convert_wazuh.py
 
-      # Enable once replay_and_score.py exists (exit 1 if targets are missed)
-      # - name: Replay logs and score detection / false-positive rates
-      #   if: steps.changed.outputs.files != ''
-      #   env:
-      #     FILES: ${{ steps.changed.outputs.files }}
-      #   run: echo "$FILES" | xargs -d '\n' python scripts/replay_and_score.py
-
-      - name: Save output
+      # The AI candidates remain review artifacts. They are not fed to the
+      # converter, corpus test, or deployment until a human promotes them into
+      # rules/ and the ordinary pipeline checks them.
+      - name: Save converted output
         if: always() && steps.changed.outputs.files != ''
         uses: actions/upload-artifact@v4
         with:
           name: converted-rules
           path: out/
+          if-no-files-found: ignore
+
+      - name: Save AI rule candidates for review
+        if: always() && github.event_name == 'push' && steps.changed.outputs.files != ''
+        uses: actions/upload-artifact@v4
+        with:
+          name: ai-rule-candidates
+          path: AI_rules/
+          if-no-files-found: ignore
 
   # ---------------------------------------------------------------
-  # 1b. Detection test (runs on every PR and on every push to main).
-  #     Replays the labelled event corpus (tests/corpus/corpus.jsonl)
-  #     against ALL rules, converted with the same scripts/convert_wazuh.py
-  #     used for deployment. Fails if a rule misses a labelled attack (FN)
-  #     or fires on an ordinary benign event (FP). Lookalike events are
-  #     only reported. Needs no secrets and never talks to Wazuh.
-  #     Mark "detection-test" as a required status check in branch protection.
+  # 1b. Detection test against the labelled corpus.
   # ---------------------------------------------------------------
   detection-test:
     runs-on: ubuntu-latest
@@ -124,8 +213,7 @@ jobs:
         run: python scripts/fp_check.py
 
   # ---------------------------------------------------------------
-  # 2. Auto-merge (PRs only). Turns on auto-merge; GitHub merges
-  #    the PR once every required check is green.
+  # 2. Auto-merge (PRs only).
   # ---------------------------------------------------------------
   automerge:
     needs: [process-rules, detection-test]
@@ -142,11 +230,7 @@ jobs:
         run: gh pr merge --auto --squash "$PR_URL"
 
   # ---------------------------------------------------------------
-  # 3a. Deploy DRY RUN (default). Runs on a GitHub-hosted runner after a
-  #     merge to main. Nothing is sent to Wazuh: it builds the bundle,
-  #     prints it and saves it as an artifact.
-  #     Rebuilds from ALL rules, because process-rules only converts the
-  #     files that changed in this push.
+  # 3a. Deploy dry run (default).
   # ---------------------------------------------------------------
   deploy:
     needs: [process-rules, detection-test]
@@ -163,12 +247,16 @@ jobs:
         run: pip install pyyaml pysigma requests
 
       - name: Validate and convert ALL rules
+        shell: bash
         run: |
-          python scripts/process_rules.py
-          python scripts/convert_wazuh.py
+          mapfile -t ALL_RULE_FILES < <(find rules -maxdepth 1 -type f \( -name '*.yml' -o -name '*.yaml' \) -print | sort)
+          if [ ${#ALL_RULE_FILES[@]} -eq 0 ]; then
+            echo "::error::No Sigma rules found in rules/"
+            exit 1
+          fi
+          python scripts/process_rules.py "${ALL_RULE_FILES[@]}"
+          python scripts/convert_wazuh.py "${ALL_RULE_FILES[@]}"
 
-      # FIX: safety net. If convert_wazuh.py did not create the bundle itself,
-      # join the per-rule XML files into it. Does nothing if the bundle exists.
       - name: Make sure the bundle exists
         run: |
           if [ ! -s out/wazuh/sigma_rules_bundle.xml ]; then
@@ -192,15 +280,7 @@ jobs:
           path: out/wazuh/sigma_rules_bundle.xml
 
   # ---------------------------------------------------------------
-  # 3b. REAL deploy to a Wazuh manager running in Docker.
-  #     Only runs when the repository variable WAZUH_DEPLOY = true.
-  #     Runs on a SELF-HOSTED runner installed on the machine that runs
-  #     Docker, because GitHub's servers cannot reach a Docker container
-  #     on your own computer. Needs no SSH keys or secrets.
-  #
-  #     Optional repository variable WAZUH_CONTAINER = name of the Wazuh
-  #     manager container (default: single-node-wazuh.manager-1).
-  #     Check yours with:  docker ps --format "{{.Names}}"
+  # 3b. Real deploy to Wazuh manager in Docker (self-hosted runner).
   # ---------------------------------------------------------------
   deploy-wazuh:
     needs: [process-rules, detection-test]
@@ -215,11 +295,16 @@ jobs:
           .venv/bin/pip install pyyaml pysigma requests
 
       - name: Validate and convert ALL rules
+        shell: bash
         run: |
-          .venv/bin/python scripts/process_rules.py
-          .venv/bin/python scripts/convert_wazuh.py
+          mapfile -t ALL_RULE_FILES < <(find rules -maxdepth 1 -type f \( -name '*.yml' -o -name '*.yaml' \) -print | sort)
+          if [ ${#ALL_RULE_FILES[@]} -eq 0 ]; then
+            echo "::error::No Sigma rules found in rules/"
+            exit 1
+          fi
+          .venv/bin/python scripts/process_rules.py "${ALL_RULE_FILES[@]}"
+          .venv/bin/python scripts/convert_wazuh.py "${ALL_RULE_FILES[@]}"
 
-      # FIX: same safety net as in the dry-run job (see above).
       - name: Make sure the bundle exists
         run: |
           if [ ! -s out/wazuh/sigma_rules_bundle.xml ]; then
