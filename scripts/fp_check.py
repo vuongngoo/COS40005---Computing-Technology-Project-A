@@ -113,6 +113,7 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("rules", nargs="*")
     ap.add_argument("--corpus", default=str(ROOT / "tests" / "corpus" / "corpus.jsonl"))
+    ap.add_argument("--json", metavar="FILE", help="also write the results to this JSON file")
     args = ap.parse_args()
 
     paths = [pathlib.Path(r) for r in args.rules] if args.rules else sorted((ROOT / "rules").glob("*.yml"))
@@ -125,6 +126,7 @@ def main():
     print(f"Corpus: {len(events)} events  (attack {n_att}, benign ordinary {n_ord}, benign lookalike {n_look})\n")
 
     rows, details, failed = [], [], False
+    json_rules = []
     for r in rules:
         tp = fn = fp = look = 0
         fn_cmds, fp_cmds, look_cmds, miss_note = [], {}, {}, ""
@@ -156,6 +158,14 @@ def main():
         if miss_total:
             miss_note = f"{miss_hit}/{miss_total} known-miss detected"
         rows.append((r["file"], r["technique"] or "-", r["base"], f"{tp}/{positives}", fn, fp, look, miss_note, status))
+        #append json rules
+        json_rules.append({
+            "file": r["file"], "title": r["title"], "technique": r["technique"], "wazuh_id": r["base"],
+            "tp": tp, "fn": fn, "fp": fp, "lookalike": look, "status": status,
+            "known_gaps": {"detected": miss_hit, "total": miss_total} if miss_total else None,
+            "missed_events": fn_cmds, "false_positive_events": fp_cmds, "lookalike_events": look_cmds,
+        })
+
         for c in fn_cmds:
             details.append(f"  FN  {r['file']}: attack not detected: {c}")
         for c, n in fp_cmds.items():
@@ -175,6 +185,18 @@ def main():
     tot_look = sum(r[6] for r in rows)
     print(f"\nFP on ordinary benign events: {tot_fp} (limit 0)  |  lookalike hits (info only): {tot_look}")
     print("RESULT:", "FAIL" if failed else "PASS")
+
+    if args.json:  # export json 
+        out = pathlib.Path(args.json)
+        out.parent.mkdir(parents=True, exist_ok=True)
+        out.write_text(json.dumps({
+            "schema_version": 1,
+            "result": "FAIL" if failed else "PASS",
+            "corpus": {"events": len(events), "attack": n_att, "benign_ordinary": n_ord,
+                       "benign_lookalike": n_look},
+            "totals": {"ordinary_fp": tot_fp, "lookalike_hits": tot_look},
+            "rules": json_rules,
+        }, indent=2) + "\n", encoding="utf-8")
 
     summary = os.environ.get("GITHUB_STEP_SUMMARY")
     if summary:
