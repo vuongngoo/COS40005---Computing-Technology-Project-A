@@ -207,10 +207,29 @@ jobs:
           python-version: "3.12"
 
       - name: Install dependencies
-        run: pip install pyyaml pysigma
+        run: pip install pyyaml pysigma mitreattack-python weasyprint
 
       - name: Replay corpus (TP / FN / FP per rule)
-        run: python scripts/fp_check.py
+        run: python scripts/fp_check.py --json out/corpus_result.json
+
+      # ATT&CK coverage report (PDF heatmap + Navigator layer). It runs even when the replay failed, so a failing PR still gets its report, but it can never fail the job itself
+
+      - name: ATT&CK coverage report
+        if: always() && hashFiles('out/corpus_result.json') != ''
+        continue-on-error: true
+        env:
+          ATTACK_VERSION: ${{ vars.ATTACK_VERSION }}
+        run: |
+          sudo apt-get install -y --no-install-recommends libpango-1.0-0 libpangoft2-1.0-0 || true
+          python scripts/generate_attack_report.py --results out/corpus_result.json \
+            ${ATTACK_VERSION:+--attack-version "$ATTACK_VERSION"}
+
+      - name: Save coverage report
+        if: always() && hashFiles('out/report/attack_coverage.pdf') != ''
+        uses: actions/upload-artifact@v4
+        with:
+          name: attack-coverage
+          path: out/report/
 
   # ---------------------------------------------------------------
   # 2. Auto-merge (PRs only).
