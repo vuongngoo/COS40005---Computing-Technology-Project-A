@@ -4,7 +4,7 @@ status: experimental
 description: Detects reg.exe saving or exporting the SAM, SECURITY or SYSTEM registry hives (the hive root, not a subkey), used to extract local account password hashes offline.
 references:
   - https://attack.mitre.org/techniques/T1003/002/
-author: Duy
+author: Duy d
 date: '2026-11-28'
 logsource:
   category: process_creation
