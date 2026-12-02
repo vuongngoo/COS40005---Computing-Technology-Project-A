@@ -76,57 +76,57 @@ jobs:
 
       # process_rules.py removes only newly-added invalid source rules on a push
       # to main; on PRs or edits to existing rules, it reports but keeps them.
-      # - name: Commit removal of rejected original rules
-      #   if: always() && github.event_name == 'push' && steps.changed.outputs.files != ''
-      #   shell: bash
-      #   run: |
-      #     if [ -n "$(git status --porcelain -- rules/)" ]; then
-      #       git config user.name  "github-actions[bot]"
-      #       git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-      #       git add -A rules/
-      #       git commit -m "CI: remove rejected rules (run ${{ github.run_id }})"
-      #       git pull --rebase origin "${{ github.ref_name }}"
-      #       git push origin "HEAD:${{ github.ref_name }}"
-      #     fi
+      - name: Commit removal of rejected original rules
+        if: always() && github.event_name == 'push' && steps.changed.outputs.files != ''
+        shell: bash
+        run: |
+          if [ -n "$(git status --porcelain -- rules/)" ]; then
+            git config user.name  "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git add -A rules/
+            git commit -m "CI: remove rejected rules (run ${{ github.run_id }})"
+            git pull --rebase origin "${{ github.ref_name }}"
+            git push origin "HEAD:${{ github.ref_name }}"
+          fi
 
-      # # AI generation is deliberately restricted to pushes to main. Pull
-      # # requests (especially from forks) must never receive the API secret.
-      # # A missing key or provider failure is a warning and does not block the
-      # # normal detection pipeline.
-      # - name: Generate AI rule candidates (one request per changed source rule)
-      #   if: github.event_name == 'push' && steps.changed.outputs.files != ''
-      #   env:
-      #     FILES: ${{ steps.changed.outputs.files }}
-      #     OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
-      #     OPENROUTER_MODEL: ${{ vars.OPENROUTER_MODEL }}
-      #   shell: bash
-      #   run: |
-      #     if [ -z "${OPENROUTER_API_KEY:-}" ]; then
-      #       echo "::warning::OPENROUTER_API_KEY is not configured; skipping AI rule suggestions."
-      #       exit 0
-      #     fi
+      # AI generation is deliberately restricted to pushes to main. Pull
+      # requests (especially from forks) must never receive the API secret.
+      # A missing key or provider failure is a warning and does not block the
+      # normal detection pipeline.
+      - name: Generate AI rule candidates (one request per changed source rule)
+        if: github.event_name == 'push' && steps.changed.outputs.files != ''
+        env:
+          FILES: ${{ steps.changed.outputs.files }}
+          OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
+          OPENROUTER_MODEL: ${{ vars.OPENROUTER_MODEL }}
+        shell: bash
+        run: |
+          if [ -z "${OPENROUTER_API_KEY:-}" ]; then
+            echo "::warning::OPENROUTER_API_KEY is not configured; skipping AI rule suggestions."
+            exit 0
+          fi
 
-      #     mkdir -p AI_rules/generated
-      #     generation_failed=0
+          mkdir -p AI_rules/generated
+          generation_failed=0
 
-      #     while IFS= read -r rule_file; do
-      #       [ -n "$rule_file" ] || continue
-      #       [ -f "$rule_file" ] || continue
-      #       echo "Generating AI candidates for $rule_file"
-      #       if python scripts/AI_Rule_Suggesting_Module.py \
-      #         --input "$rule_file" \
-      #         --num-rules 3 \
-      #         --output-dir AI_rules/generated; then
-      #         :
-      #       else
-      #         echo "::warning::AI generation failed for $rule_file; continuing with other rules."
-      #         generation_failed=1
-      #       fi
-      #     done <<< "$FILES"
+          while IFS= read -r rule_file; do
+            [ -n "$rule_file" ] || continue
+            [ -f "$rule_file" ] || continue
+            echo "Generating AI candidates for $rule_file"
+            if python scripts/AI_Rule_Suggesting_Module.py \
+              --input "$rule_file" \
+              --num-rules 3 \
+              --output-dir AI_rules/generated; then
+              :
+            else
+              echo "::warning::AI generation failed for $rule_file; continuing with other rules."
+              generation_failed=1
+            fi
+          done <<< "$FILES"
 
-      #     if [ "$generation_failed" -ne 0 ]; then
-      #       echo "::warning::One or more AI suggestion requests failed. Original rule checks remain authoritative."
-      #     fi
+          if [ "$generation_failed" -ne 0 ]; then
+            echo "::warning::One or more AI suggestion requests failed. Original rule checks remain authoritative."
+          fi
 
       # Reuse the repository's actual validation logic for generated candidates:
       # required metadata, UUID, live ATT&CK technique tag, and pySigma parsing.
