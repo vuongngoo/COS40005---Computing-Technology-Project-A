@@ -8,7 +8,7 @@ author: Group 7
 date: '2026-11-28'
 tags:
   - attack.execution
-  - attack.t1059.001
+  - attack
 logsource:
   category: process_creation
   product: windows
