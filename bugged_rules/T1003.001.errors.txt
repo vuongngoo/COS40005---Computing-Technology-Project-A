@@ -1,0 +1,2 @@
+T1003.001.yml (existing rule edited into an invalid state)
+- no valid ATT&CK technique tag found
