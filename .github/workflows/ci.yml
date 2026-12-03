@@ -51,7 +51,8 @@ jobs:
           if [ "$BASE" = "0000000000000000000000000000000000000000" ]; then
             FILES=$(find rules -maxdepth 1 -type f \( -name '*.yml' -o -name '*.yaml' \) -print 2>/dev/null | sort || true)
           else
-            FILES=$(git diff --name-only --diff-filter=AM "$BASE" "$GITHUB_SHA" -- 'rules/*.yml' 'rules/*.yaml')
+            # --no-renames: a renamed (and broken) rule shows up as an added file
+            FILES=$(git diff --no-renames --name-only --diff-filter=AM "$BASE" "$GITHUB_SHA" -- 'rules/*.yml' 'rules/*.yaml')
           fi
 
           echo "Changed rules:"
@@ -76,14 +77,22 @@ jobs:
         if: always() && github.event_name == 'push' && steps.changed.outputs.files != ''
         shell: bash
         run: |
-          if [ -n "$(git status --porcelain -- rules/)" ]; then
+          if [ -n "$(git status --porcelain -- rules/ bugged_rules/)" ]; then
             git config user.name  "github-actions[bot]"
             git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
             git add -A rules/
-            git commit -m "CI: remove rejected rules (run ${{ github.run_id }})"
+            if [ -d bugged_rules ]; then git add -A bugged_rules/; fi
+            git commit -m "CI: move rejected rules to bugged_rules (run ${{ github.run_id }})"
             git pull --rebase origin "${{ github.ref_name }}"
             git push origin "HEAD:${{ github.ref_name }}"
           fi
+
+      - name: Save bugged rules
+        if: always() && hashFiles('bugged_rules/**') != ''
+        uses: actions/upload-artifact@v4
+        with:
+          name: bugged-rules
+          path: bugged_rules/
 
   convert-rules:
     name: Rule Converting Module
