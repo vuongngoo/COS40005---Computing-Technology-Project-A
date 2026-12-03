@@ -20,10 +20,10 @@ permissions:
 
 jobs:
   # ===============================================================
-  # 1. Check changed rules (every PR and every push to main).
-  #    The job id "process-rules" is kept for branch protection.
+  # MODULE 1: Rule Syntax Checking
   # ===============================================================
   process-rules:
+    name: Rule Syntax Checking Module
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -92,10 +92,203 @@ jobs:
           fi
 
   # ===============================================================
-  # 2. Generate AI rule candidates (pushes to main only).
-  #    Pull requests must never receive the API secret.
+  # MODULE 2: Rule Converting
   # ===============================================================
-  ai-generate:
+  convert-rules:
+    name: Rule Converting Module
+    needs: process-rules
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install dependencies
+        run: pip install pyyaml pysigma requests
+
+      - name: Convert changed original rules to Wazuh
+        if: needs.process-rules.outputs.files != ''
+        env:
+          FILES: ${{ needs.process-rules.outputs.files }}
+        shell: bash
+        run: printf '%s\n' "$FILES" | xargs -d '\n' -r python scripts/convert_wazuh.py
+
+      - name: Save converted output
+        if: always() && needs.process-rules.outputs.files != ''
+        uses: actions/upload-artifact@v4
+        with:
+          name: converted-rules
+          path: out/
+          if-no-files-found: ignore
+
+  # ===============================================================
+  # MODULE 3: Rule Testing
+  # ===============================================================
+  detection-test:
+    name: Rule Testing Module
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install dependencies
+        run: pip install pyyaml pysigma mitreattack-python weasyprint
+
+      - name: Replay corpus (TP / FN / FP per rule)
+        run: python scripts/fp_check.py --json out/corpus_result.json
+
+      - name: Hand results to the report job
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: corpus-results
+          path: out/
+          if-no-files-found: ignore
+
+  # ===============================================================
+  # MODULE 4: Report Generating (never fails the workflow)
+  # ===============================================================
+  coverage-report:
+    name: Report Generating Module
+    needs: detection-test
+    if: ${{ !cancelled() }}
+    continue-on-error: true
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install dependencies
+        run: |
+          pip install pyyaml pysigma mitreattack-python weasyprint
+          sudo apt-get install -y --no-install-recommends libpango-1.0-0 libpangoft2-1.0-0 || true
+
+      - name: Get corpus results
+        uses: actions/download-artifact@v4
+        with:
+          name: corpus-results
+          path: out
+
+      - name: Generate coverage report
+        env:
+          ATTACK_VERSION: ${{ vars.ATTACK_VERSION }}
+        run: |
+          python scripts/generate_attack_report.py --results out/corpus_result.json \
+            ${ATTACK_VERSION:+--attack-version "$ATTACK_VERSION"}
+
+      - name: Save coverage report
+        if: always() && hashFiles('out/report/attack_coverage.pdf') != ''
+        uses: actions/upload-artifact@v4
+        with:
+          name: attack-coverage
+          path: out/report/
+
+  # ===============================================================
+  # MODULE 5: Rule Deploying (dry run by default, or real Wazuh)
+  # ===============================================================
+  deploy:
+    name: Rule Deploying Module (dry run)
+    needs: [process-rules, convert-rules, detection-test]
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main' && vars.WAZUH_DEPLOY != 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install dependencies
+        run: pip install pyyaml pysigma requests
+
+      - name: Validate and convert ALL rules
+        shell: bash
+        run: |
+          mapfile -t ALL_RULE_FILES < <(find rules -maxdepth 1 -type f \( -name '*.yml' -o -name '*.yaml' \) -print | sort)
+          if [ ${#ALL_RULE_FILES[@]} -eq 0 ]; then
+            echo "::error::No Sigma rules found in rules/"
+            exit 1
+          fi
+          python scripts/process_rules.py "${ALL_RULE_FILES[@]}"
+          python scripts/convert_wazuh.py "${ALL_RULE_FILES[@]}"
+
+      - name: Make sure the bundle exists
+        run: |
+          if [ ! -s out/wazuh/sigma_rules_bundle.xml ]; then
+            echo "Bundle not created by convert script, building it from out/wazuh/*.xml"
+            ls out/wazuh/*.xml > /dev/null
+            cat out/wazuh/*.xml > /tmp/sigma_rules_bundle.xml
+            mv /tmp/sigma_rules_bundle.xml out/wazuh/sigma_rules_bundle.xml
+          fi
+          test -s out/wazuh/sigma_rules_bundle.xml
+
+      - name: Dry run (testing mode, nothing is sent to Wazuh)
+        run: |
+          echo "Dry run: this bundle would be deployed to /var/ossec/etc/rules/sigma_rules.xml"
+          ls -l out/wazuh/
+          head -50 out/wazuh/sigma_rules_bundle.xml
+
+      - name: Save bundle for inspection
+        uses: actions/upload-artifact@v4
+        with:
+          name: wazuh-bundle-dry-run
+          path: out/wazuh/sigma_rules_bundle.xml
+
+  deploy-wazuh:
+    name: Rule Deploying Module (Wazuh)
+    needs: [process-rules, convert-rules, detection-test]
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main' && vars.WAZUH_DEPLOY == 'true'
+    runs-on: [self-hosted, linux]
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install dependencies
+        run: |
+          python3 -m venv .venv
+          .venv/bin/pip install pyyaml pysigma requests
+
+      - name: Validate and convert ALL rules
+        shell: bash
+        run: |
+          mapfile -t ALL_RULE_FILES < <(find rules -maxdepth 1 -type f \( -name '*.yml' -o -name '*.yaml' \) -print | sort)
+          if [ ${#ALL_RULE_FILES[@]} -eq 0 ]; then
+            echo "::error::No Sigma rules found in rules/"
+            exit 1
+          fi
+          .venv/bin/python scripts/process_rules.py "${ALL_RULE_FILES[@]}"
+          .venv/bin/python scripts/convert_wazuh.py "${ALL_RULE_FILES[@]}"
+
+      - name: Make sure the bundle exists
+        run: |
+          if [ ! -s out/wazuh/sigma_rules_bundle.xml ]; then
+            echo "Bundle not created by convert script, building it from out/wazuh/*.xml"
+            ls out/wazuh/*.xml > /dev/null
+            cat out/wazuh/*.xml > /tmp/sigma_rules_bundle.xml
+            mv /tmp/sigma_rules_bundle.xml out/wazuh/sigma_rules_bundle.xml
+          fi
+          test -s out/wazuh/sigma_rules_bundle.xml
+
+      - name: Deploy bundle to Wazuh through the API
+        env:
+          WAZUH_API_URL: ${{ vars.WAZUH_API_URL }}
+          WAZUH_API_USER: ${{ secrets.WAZUH_API_USER }}
+          WAZUH_API_PASSWORD: ${{ secrets.WAZUH_API_PASSWORD }}
+          WAZUH_API_VERIFY_TLS: ${{ vars.WAZUH_API_VERIFY_TLS }}
+        run: python3 scripts/deploy_wazuh_api.py out/wazuh/sigma_rules_bundle.xml
+
+  # ===============================================================
+  # MODULE 6: AI Rule Suggesting (push only, review only)
+  # ===============================================================
+  ai-suggest:
+    name: AI Rule Suggesting Module
     needs: process-rules
     if: github.event_name == 'push' && needs.process-rules.outputs.files != ''
     runs-on: ubuntu-latest
@@ -144,38 +337,6 @@ jobs:
             echo "::warning::One or more AI suggestion requests failed. Original rule checks remain authoritative."
           fi
 
-      # Jobs do not share files, so pass the candidates on as an artifact.
-      - name: Hand candidates to the validation job
-        uses: actions/upload-artifact@v4
-        with:
-          name: ai-candidates-raw
-          path: AI_rules/generated/
-          if-no-files-found: ignore
-
-  # ===============================================================
-  # 3. Validate AI candidates. Review only, never deployed.
-  # ===============================================================
-  ai-validate:
-    needs: ai-generate
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-
-      - uses: actions/setup-python@v5
-        with:
-          python-version: "3.12"
-
-      - name: Install dependencies
-        run: pip install pyyaml pysigma requests
-
-      # The artifact does not exist when nothing was generated.
-      - name: Get AI candidates
-        continue-on-error: true
-        uses: actions/download-artifact@v4
-        with:
-          name: ai-candidates-raw
-          path: AI_rules/generated
-
       - name: Validate AI candidates with process_rules.py
         shell: bash
         run: |
@@ -220,108 +381,10 @@ jobs:
           if-no-files-found: ignore
 
   # ===============================================================
-  # 4. Convert changed rules to Wazuh.
-  #    No job-level "if": a skipped job would also skip deploy/automerge.
-  # ===============================================================
-  convert-rules:
-    needs: process-rules
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-
-      - uses: actions/setup-python@v5
-        with:
-          python-version: "3.12"
-
-      - name: Install dependencies
-        run: pip install pyyaml pysigma requests
-
-      - name: Convert changed original rules to Wazuh
-        if: needs.process-rules.outputs.files != ''
-        env:
-          FILES: ${{ needs.process-rules.outputs.files }}
-        shell: bash
-        run: printf '%s\n' "$FILES" | xargs -d '\n' -r python scripts/convert_wazuh.py
-
-      - name: Save converted output
-        if: always() && needs.process-rules.outputs.files != ''
-        uses: actions/upload-artifact@v4
-        with:
-          name: converted-rules
-          path: out/
-          if-no-files-found: ignore
-
-  # ===============================================================
-  # 5. Detection test against the labelled corpus.
-  # ===============================================================
-  detection-test:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-
-      - uses: actions/setup-python@v5
-        with:
-          python-version: "3.12"
-
-      - name: Install dependencies
-        run: pip install pyyaml pysigma mitreattack-python weasyprint
-
-      - name: Replay corpus (TP / FN / FP per rule)
-        run: python scripts/fp_check.py --json out/corpus_result.json
-
-      - name: Hand results to the report job
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: corpus-results
-          path: out/
-          if-no-files-found: ignore
-
-  # ===============================================================
-  # 6. ATT&CK coverage report (PDF heatmap + Navigator layer).
-  #    Runs even if the replay failed, and never fails the workflow.
-  # ===============================================================
-  coverage-report:
-    needs: detection-test
-    if: ${{ !cancelled() }}
-    continue-on-error: true
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-
-      - uses: actions/setup-python@v5
-        with:
-          python-version: "3.12"
-
-      - name: Install dependencies
-        run: |
-          pip install pyyaml pysigma mitreattack-python weasyprint
-          sudo apt-get install -y --no-install-recommends libpango-1.0-0 libpangoft2-1.0-0 || true
-
-      - name: Get corpus results
-        uses: actions/download-artifact@v4
-        with:
-          name: corpus-results
-          path: out
-
-      - name: Generate coverage report
-        env:
-          ATTACK_VERSION: ${{ vars.ATTACK_VERSION }}
-        run: |
-          python scripts/generate_attack_report.py --results out/corpus_result.json \
-            ${ATTACK_VERSION:+--attack-version "$ATTACK_VERSION"}
-
-      - name: Save coverage report
-        if: always() && hashFiles('out/report/attack_coverage.pdf') != ''
-        uses: actions/upload-artifact@v4
-        with:
-          name: attack-coverage
-          path: out/report/
-
-  # ===============================================================
-  # 7. Auto-merge (PRs only).
+  # Helper (not a module): auto-merge for PRs
   # ===============================================================
   automerge:
+    name: Auto-merge
     needs: [process-rules, convert-rules, detection-test]
     if: github.event_name == 'pull_request'
     runs-on: ubuntu-latest
@@ -334,97 +397,3 @@ jobs:
           PR_URL: ${{ github.event.pull_request.html_url }}
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: gh pr merge --auto --squash "$PR_URL"
-
-  # ===============================================================
-  # 8a. Deploy dry run (default).
-  # ===============================================================
-  deploy:
-    needs: [process-rules, convert-rules, detection-test]
-    if: github.event_name == 'push' && github.ref == 'refs/heads/main' && vars.WAZUH_DEPLOY != 'true'
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-
-      - uses: actions/setup-python@v5
-        with:
-          python-version: "3.12"
-
-      - name: Install dependencies
-        run: pip install pyyaml pysigma requests
-
-      - name: Validate and convert ALL rules
-        shell: bash
-        run: |
-          mapfile -t ALL_RULE_FILES < <(find rules -maxdepth 1 -type f \( -name '*.yml' -o -name '*.yaml' \) -print | sort)
-          if [ ${#ALL_RULE_FILES[@]} -eq 0 ]; then
-            echo "::error::No Sigma rules found in rules/"
-            exit 1
-          fi
-          python scripts/process_rules.py "${ALL_RULE_FILES[@]}"
-          python scripts/convert_wazuh.py "${ALL_RULE_FILES[@]}"
-
-      - name: Make sure the bundle exists
-        run: |
-          if [ ! -s out/wazuh/sigma_rules_bundle.xml ]; then
-            echo "Bundle not created by convert script, building it from out/wazuh/*.xml"
-            ls out/wazuh/*.xml > /dev/null
-            cat out/wazuh/*.xml > /tmp/sigma_rules_bundle.xml
-            mv /tmp/sigma_rules_bundle.xml out/wazuh/sigma_rules_bundle.xml
-          fi
-          test -s out/wazuh/sigma_rules_bundle.xml
-
-      - name: Dry run (testing mode, nothing is sent to Wazuh)
-        run: |
-          echo "Dry run: this bundle would be deployed to /var/ossec/etc/rules/sigma_rules.xml"
-          ls -l out/wazuh/
-          head -50 out/wazuh/sigma_rules_bundle.xml
-
-      - name: Save bundle for inspection
-        uses: actions/upload-artifact@v4
-        with:
-          name: wazuh-bundle-dry-run
-          path: out/wazuh/sigma_rules_bundle.xml
-
-  # ===============================================================
-  # 8b. Real deploy to Wazuh manager in Docker (self-hosted runner).
-  # ===============================================================
-  deploy-wazuh:
-    needs: [process-rules, convert-rules, detection-test]
-    if: github.event_name == 'push' && github.ref == 'refs/heads/main' && vars.WAZUH_DEPLOY == 'true'
-    runs-on: [self-hosted, linux]
-    steps:
-      - uses: actions/checkout@v4
-
-      - name: Install dependencies
-        run: |
-          python3 -m venv .venv
-          .venv/bin/pip install pyyaml pysigma requests
-
-      - name: Validate and convert ALL rules
-        shell: bash
-        run: |
-          mapfile -t ALL_RULE_FILES < <(find rules -maxdepth 1 -type f \( -name '*.yml' -o -name '*.yaml' \) -print | sort)
-          if [ ${#ALL_RULE_FILES[@]} -eq 0 ]; then
-            echo "::error::No Sigma rules found in rules/"
-            exit 1
-          fi
-          .venv/bin/python scripts/process_rules.py "${ALL_RULE_FILES[@]}"
-          .venv/bin/python scripts/convert_wazuh.py "${ALL_RULE_FILES[@]}"
-
-      - name: Make sure the bundle exists
-        run: |
-          if [ ! -s out/wazuh/sigma_rules_bundle.xml ]; then
-            echo "Bundle not created by convert script, building it from out/wazuh/*.xml"
-            ls out/wazuh/*.xml > /dev/null
-            cat out/wazuh/*.xml > /tmp/sigma_rules_bundle.xml
-            mv /tmp/sigma_rules_bundle.xml out/wazuh/sigma_rules_bundle.xml
-          fi
-          test -s out/wazuh/sigma_rules_bundle.xml
-
-      - name: Deploy bundle to Wazuh through the API
-        env:
-          WAZUH_API_URL: ${{ vars.WAZUH_API_URL }}
-          WAZUH_API_USER: ${{ secrets.WAZUH_API_USER }}
-          WAZUH_API_PASSWORD: ${{ secrets.WAZUH_API_PASSWORD }}
-          WAZUH_API_VERIFY_TLS: ${{ vars.WAZUH_API_VERIFY_TLS }}
-        run: python3 scripts/deploy_wazuh_api.py out/wazuh/sigma_rules_bundle.xml
