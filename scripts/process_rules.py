@@ -5,15 +5,17 @@ Usage:
   python scripts/process_rules.py rules/a.yml rules/b.yml   # check ONLY these files
 
 Fails (exit 1) with a clear message if a checked rule is invalid.
-Needs: pip install pyyaml pysigma
+Needs: pip install pyyaml pysigma requests
 """
-import datetime, json, os, pathlib, re, sys, uuid, yaml, requests, os, shutil, subprocess
+import datetime, json, os, pathlib, re, shutil, subprocess, sys, uuid, yaml, requests
 
 from sigma.collection import SigmaCollection
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 RULES_DIR = ROOT / "rules"    
-REJECTED_DIR = ROOT / "out" / "rejected"
+# Broken rules are copied here before they are removed from the repo. It is OUTSIDE out/ on purpose:
+# out/ is uploaded as the "converted-rules" artifact, bugged rules get their own artifact.
+BUGGED_DIR = ROOT / "bugged_rules"
 OUT = ROOT / "out" / "converted"
 REQUIRED = ["title", "id", "status", "author", "date", "tags",
             "logsource", "detection", "level", "falsepositives"]
@@ -22,21 +24,27 @@ STATUSES = {"stable", "test", "experimental", "deprecated", "unsupported"}
 
 
 
-ATTACK_URL = (
+# Pinned: "master" moves with every MITRE release, so a
+# rule that is valid today could be rejected, and now removed
+ATTACK_URL = os.environ.get("ATTACK_URL") or (
     "https://raw.githubusercontent.com/mitre-attack/"
-    "attack-stix-data/master/enterprise-attack/enterprise-attack.json"
+    "attack-stix-data/master/enterprise-attack/enterprise-attack-18.1.json"
 )
-def is_new_file(path):
-    """True only if we can PROVE the file did not exist before this push (BASE_SHA)."""
+def file_history(path):
+    """Compare with the commit before this push (BASE_SHA).
+    "new"      = the file did not exist before this push
+    "existing" = the file already existed and this push changed it
+    "unknown"  = cannot tell (no BASE_SHA, new branch, bad SHA): never guess"""
     base = os.environ.get("BASE_SHA", "")
     if not base or set(base) == {"0"}:
-        return False
+        return "unknown"
     git = lambda *a: subprocess.run(["git", *a], cwd=ROOT, capture_output=True)
     if git("cat-file", "-e", f"{base}^{{commit}}").returncode != 0:
-        return False                                   # unknown base: never guess
+        return "unknown"
     rel = path.resolve().relative_to(ROOT).as_posix()
-    return git("cat-file", "-e", f"{base}:{rel}").returncode != 0
-  
+    return "existing" if git("cat-file", "-e", f"{base}:{rel}").returncode == 0 else "new"
+
+
 def load_attack_ids():
     try:
         response = requests.get(ATTACK_URL, timeout=30)
@@ -217,16 +225,19 @@ def to_query(detection):
 
 def remove_rejected_rules(invalid, changed_files_mode, enabled):
     """invalid = [(path, problems)]. Returns {file name: what happened}.
-    A rule is deleted ONLY if all of these are true (otherwise it is kept and just reported):
+    A failing rule is removed from the repo, whether it is a NEW rule or an existing rule that
+    this push edited into an invalid state, when ALL of these are true:
       1. --remove-failed was given
       2. running in GitHub Actions on a push event
       3. specific files were passed in (changed-files mode; a full scan never deletes)
-      4. the file is NEW in this push (an existing rule that was edited is never deleted)
-    A copy goes to out/rejected/ first, so the author can recover it from the artifact."""
+      4. we can tell what this push changed (BASE_SHA is valid)
+    Otherwise the rule is kept and only reported.
+    Before removing, the broken file and its error list are copied to bugged_rules/ (own artifact)."""
     actions = {}
     in_push = (os.environ.get("GITHUB_ACTIONS") == "true"
                and os.environ.get("GITHUB_EVENT_NAME") == "push")
-    for path, _problems in invalid:
+
+    for path, problems in invalid:
         if not enabled:
             actions[path.name] = "kept"
         elif not in_push:
@@ -235,18 +246,26 @@ def remove_rejected_rules(invalid, changed_files_mode, enabled):
             actions[path.name] = "kept (a full scan never deletes)"
         elif path.resolve().parent != RULES_DIR.resolve() or path.suffix.lower() != ".yml":
             actions[path.name] = "kept (not a rule file)"
-        elif not is_new_file(path):
-            actions[path.name] = "kept (existing rule: fix it, do not delete)"
         else:
+            history = file_history(path)
+            if history == "unknown":
+                actions[path.name] = "kept (cannot tell what this push changed)"
+                continue
+            label = "new rule" if history == "new" else "existing rule edited into an invalid state"
             try:
-                REJECTED_DIR.mkdir(parents=True, exist_ok=True)
-                shutil.copy2(path, REJECTED_DIR / path.name)
+                BUGGED_DIR.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(path, BUGGED_DIR / path.name)
+                (BUGGED_DIR / f"{path.stem}.errors.txt").write_text(
+                    f"{path.name} ({label})\n" + "\n".join(f"- {p}" for p in problems) + "\n",
+                    encoding="utf-8",
+                )
                 path.unlink()
-                actions[path.name] = "removed from rules/ (copy in artifact out/rejected/)"
+                actions[path.name] = f"removed from rules/ ({label}; copy in artifact bugged-rules)"
             except OSError as e:
                 actions[path.name] = f"kept (delete failed: {e})"
     return actions
-          
+
+
 def main():
     argv = sys.argv[1:]
     remove = "--remove-failed" in argv
