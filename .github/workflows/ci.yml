@@ -19,14 +19,16 @@ permissions:
   contents: read
 
 jobs:
-  # ---------------------------------------------------------------
-  # 1. Checks (runs on every PR and on every push to main).
-  #    The job name ("process-rules") is intended for branch protection.
-  # ---------------------------------------------------------------
+  # ===============================================================
+  # 1. Check changed rules (every PR and every push to main).
+  #    The job id "process-rules" is kept for branch protection.
+  # ===============================================================
   process-rules:
     runs-on: ubuntu-latest
     permissions:
       contents: write
+    outputs:
+      files: ${{ steps.changed.outputs.files }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -89,14 +91,28 @@ jobs:
             git push origin "HEAD:${{ github.ref_name }}"
           fi
 
-      # AI generation is deliberately restricted to pushes to main. Pull
-      # requests (especially from forks) must never receive the API secret.
-      # A missing key or provider failure is a warning and does not block the
-      # normal detection pipeline.
+  # ===============================================================
+  # 2. Generate AI rule candidates (pushes to main only).
+  #    Pull requests must never receive the API secret.
+  # ===============================================================
+  ai-generate:
+    needs: process-rules
+    if: github.event_name == 'push' && needs.process-rules.outputs.files != ''
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install dependencies
+        run: pip install pyyaml pysigma requests
+
+      # A missing key or provider failure is a warning and does not block.
       - name: Generate AI rule candidates (one request per changed source rule)
-        if: github.event_name == 'push' && steps.changed.outputs.files != ''
         env:
-          FILES: ${{ steps.changed.outputs.files }}
+          FILES: ${{ needs.process-rules.outputs.files }}
           OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
           OPENROUTER_MODEL: ${{ vars.OPENROUTER_MODEL }}
         shell: bash
@@ -128,12 +144,39 @@ jobs:
             echo "::warning::One or more AI suggestion requests failed. Original rule checks remain authoritative."
           fi
 
-      # Reuse the repository's actual validation logic for generated candidates:
-      # required metadata, UUID, live ATT&CK technique tag, and pySigma parsing.
-      # Valid and rejected candidates are separated for review. Invalid AI output
-      # does not block the original rules pipeline and is never converted/deployed.
+      # Jobs do not share files, so pass the candidates on as an artifact.
+      - name: Hand candidates to the validation job
+        uses: actions/upload-artifact@v4
+        with:
+          name: ai-candidates-raw
+          path: AI_rules/generated/
+          if-no-files-found: ignore
+
+  # ===============================================================
+  # 3. Validate AI candidates. Review only, never deployed.
+  # ===============================================================
+  ai-validate:
+    needs: ai-generate
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install dependencies
+        run: pip install pyyaml pysigma requests
+
+      # The artifact does not exist when nothing was generated.
+      - name: Get AI candidates
+        continue-on-error: true
+        uses: actions/download-artifact@v4
+        with:
+          name: ai-candidates-raw
+          path: AI_rules/generated
+
       - name: Validate AI candidates with process_rules.py
-        if: github.event_name == 'push' && steps.changed.outputs.files != ''
         shell: bash
         run: |
           shopt -s nullglob
@@ -168,35 +211,49 @@ jobs:
             echo "- Rejected candidates are in AI_rules/rejected/."
           } >> "$GITHUB_STEP_SUMMARY"
 
-      - name: Convert changed original rules to Wazuh
-        if: steps.changed.outputs.files != ''
-        env:
-          FILES: ${{ steps.changed.outputs.files }}
-        shell: bash
-        run: printf '%s\n' "$FILES" | xargs -d '\n' -r python scripts/convert_wazuh.py
-
-      # The AI candidates remain review artifacts. They are not fed to the
-      # converter, corpus test, or deployment until a human promotes them into
-      # rules/ and the ordinary pipeline checks them.
-      - name: Save converted output
-        if: always() && steps.changed.outputs.files != ''
-        uses: actions/upload-artifact@v4
-        with:
-          name: converted-rules
-          path: out/
-          if-no-files-found: ignore
-
       - name: Save AI rule candidates for review
-        if: always() && github.event_name == 'push' && steps.changed.outputs.files != ''
+        if: always()
         uses: actions/upload-artifact@v4
         with:
           name: ai-rule-candidates
           path: AI_rules/
           if-no-files-found: ignore
 
-  # ---------------------------------------------------------------
-  # 1b. Detection test against the labelled corpus.
-  # ---------------------------------------------------------------
+  # ===============================================================
+  # 4. Convert changed rules to Wazuh.
+  #    No job-level "if": a skipped job would also skip deploy/automerge.
+  # ===============================================================
+  convert-rules:
+    needs: process-rules
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install dependencies
+        run: pip install pyyaml pysigma requests
+
+      - name: Convert changed original rules to Wazuh
+        if: needs.process-rules.outputs.files != ''
+        env:
+          FILES: ${{ needs.process-rules.outputs.files }}
+        shell: bash
+        run: printf '%s\n' "$FILES" | xargs -d '\n' -r python scripts/convert_wazuh.py
+
+      - name: Save converted output
+        if: always() && needs.process-rules.outputs.files != ''
+        uses: actions/upload-artifact@v4
+        with:
+          name: converted-rules
+          path: out/
+          if-no-files-found: ignore
+
+  # ===============================================================
+  # 5. Detection test against the labelled corpus.
+  # ===============================================================
   detection-test:
     runs-on: ubuntu-latest
     steps:
@@ -212,15 +269,45 @@ jobs:
       - name: Replay corpus (TP / FN / FP per rule)
         run: python scripts/fp_check.py --json out/corpus_result.json
 
-      # ATT&CK coverage report (PDF heatmap + Navigator layer). It runs even when the replay failed, so a failing PR still gets its report, but it can never fail the job itself
+      - name: Hand results to the report job
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: corpus-results
+          path: out/
+          if-no-files-found: ignore
 
-      - name: ATT&CK coverage report
-        if: always() && hashFiles('out/corpus_result.json') != ''
-        continue-on-error: true
+  # ===============================================================
+  # 6. ATT&CK coverage report (PDF heatmap + Navigator layer).
+  #    Runs even if the replay failed, and never fails the workflow.
+  # ===============================================================
+  coverage-report:
+    needs: detection-test
+    if: ${{ !cancelled() }}
+    continue-on-error: true
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install dependencies
+        run: |
+          pip install pyyaml pysigma mitreattack-python weasyprint
+          sudo apt-get install -y --no-install-recommends libpango-1.0-0 libpangoft2-1.0-0 || true
+
+      - name: Get corpus results
+        uses: actions/download-artifact@v4
+        with:
+          name: corpus-results
+          path: out
+
+      - name: Generate coverage report
         env:
           ATTACK_VERSION: ${{ vars.ATTACK_VERSION }}
         run: |
-          sudo apt-get install -y --no-install-recommends libpango-1.0-0 libpangoft2-1.0-0 || true
           python scripts/generate_attack_report.py --results out/corpus_result.json \
             ${ATTACK_VERSION:+--attack-version "$ATTACK_VERSION"}
 
@@ -231,11 +318,11 @@ jobs:
           name: attack-coverage
           path: out/report/
 
-  # ---------------------------------------------------------------
-  # 2. Auto-merge (PRs only).
-  # ---------------------------------------------------------------
+  # ===============================================================
+  # 7. Auto-merge (PRs only).
+  # ===============================================================
   automerge:
-    needs: [process-rules, detection-test]
+    needs: [process-rules, convert-rules, detection-test]
     if: github.event_name == 'pull_request'
     runs-on: ubuntu-latest
     permissions:
@@ -248,11 +335,11 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: gh pr merge --auto --squash "$PR_URL"
 
-  # ---------------------------------------------------------------
-  # 3a. Deploy dry run (default).
-  # ---------------------------------------------------------------
+  # ===============================================================
+  # 8a. Deploy dry run (default).
+  # ===============================================================
   deploy:
-    needs: [process-rules, detection-test]
+    needs: [process-rules, convert-rules, detection-test]
     if: github.event_name == 'push' && github.ref == 'refs/heads/main' && vars.WAZUH_DEPLOY != 'true'
     runs-on: ubuntu-latest
     steps:
@@ -298,11 +385,11 @@ jobs:
           name: wazuh-bundle-dry-run
           path: out/wazuh/sigma_rules_bundle.xml
 
-  # ---------------------------------------------------------------
-  # 3b. Real deploy to Wazuh manager in Docker (self-hosted runner).
-  # ---------------------------------------------------------------
+  # ===============================================================
+  # 8b. Real deploy to Wazuh manager in Docker (self-hosted runner).
+  # ===============================================================
   deploy-wazuh:
-    needs: [process-rules, detection-test]
+    needs: [process-rules, convert-rules, detection-test]
     if: github.event_name == 'push' && github.ref == 'refs/heads/main' && vars.WAZUH_DEPLOY == 'true'
     runs-on: [self-hosted, linux]
     steps:
