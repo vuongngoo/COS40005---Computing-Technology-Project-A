@@ -19,9 +19,6 @@ permissions:
   contents: read
 
 jobs:
-  # ===============================================================
-  # MODULE 1: Rule Syntax Checking
-  # ===============================================================
   process-rules:
     name: Rule Syntax Checking Module
     runs-on: ubuntu-latest
@@ -54,7 +51,6 @@ jobs:
           if [ "$BASE" = "0000000000000000000000000000000000000000" ]; then
             FILES=$(find rules -maxdepth 1 -type f \( -name '*.yml' -o -name '*.yaml' \) -print 2>/dev/null | sort || true)
           else
-            # A = added, M = modified; deleted rules are skipped.
             FILES=$(git diff --name-only --diff-filter=AM "$BASE" "$GITHUB_SHA" -- 'rules/*.yml' 'rules/*.yaml')
           fi
 
@@ -76,8 +72,6 @@ jobs:
         run: |
           printf '%s\n' "$FILES" | xargs -d '\n' -r python scripts/process_rules.py --remove-failed
 
-      # process_rules.py removes only newly-added invalid source rules on a push
-      # to main; on PRs or edits to existing rules, it reports but keeps them.
       - name: Commit removal of rejected original rules
         if: always() && github.event_name == 'push' && steps.changed.outputs.files != ''
         shell: bash
@@ -91,9 +85,6 @@ jobs:
             git push origin "HEAD:${{ github.ref_name }}"
           fi
 
-  # ===============================================================
-  # MODULE 2: Rule Converting
-  # ===============================================================
   convert-rules:
     name: Rule Converting Module
     needs: process-rules
@@ -123,9 +114,6 @@ jobs:
           path: out/
           if-no-files-found: ignore
 
-  # ===============================================================
-  # MODULE 3: Rule Testing
-  # ===============================================================
   detection-test:
     name: Rule Testing Module
     runs-on: ubuntu-latest
@@ -150,9 +138,6 @@ jobs:
           path: out/
           if-no-files-found: ignore
 
-  # ===============================================================
-  # MODULE 4: Report Generating (never fails the workflow)
-  # ===============================================================
   coverage-report:
     name: Report Generating Module
     needs: detection-test
@@ -191,9 +176,6 @@ jobs:
           name: attack-coverage
           path: out/report/
 
-  # ===============================================================
-  # MODULE 5: Rule Deploying (dry run by default, or real Wazuh)
-  # ===============================================================
   deploy:
     name: Rule Deploying Module (dry run)
     needs: [process-rules, convert-rules, detection-test]
@@ -284,9 +266,6 @@ jobs:
           WAZUH_API_VERIFY_TLS: ${{ vars.WAZUH_API_VERIFY_TLS }}
         run: python3 scripts/deploy_wazuh_api.py out/wazuh/sigma_rules_bundle.xml
 
-  # ===============================================================
-  # MODULE 6: AI Rule Suggesting (push only, review only)
-  # ===============================================================
   ai-suggest:
     name: AI Rule Suggesting Module
     needs: process-rules
@@ -302,7 +281,6 @@ jobs:
       - name: Install dependencies
         run: pip install pyyaml pysigma requests
 
-      # A missing key or provider failure is a warning and does not block.
       - name: Generate AI rule candidates (one request per changed source rule)
         env:
           FILES: ${{ needs.process-rules.outputs.files }}
@@ -351,7 +329,6 @@ jobs:
           passed=0
           rejected=0
 
-          # Validate one candidate at a time so each can be classified correctly.
           for candidate in "${candidates[@]}"; do
             echo "Validating $candidate"
             if python scripts/process_rules.py "$candidate"; then
@@ -380,9 +357,6 @@ jobs:
           path: AI_rules/
           if-no-files-found: ignore
 
-  # ===============================================================
-  # Helper (not a module): auto-merge for PRs
-  # ===============================================================
   automerge:
     name: Auto-merge
     needs: [process-rules, convert-rules, detection-test]
