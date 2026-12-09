@@ -1,4 +1,4 @@
-title: Registry Hive Export of SAM, SECURITY or SYSTEM
+title: TESTING
 id: b854fd69-5a99-4896-8cb4-0c595de4cfaa
 status: experimental
 description: Detects reg.exe saving or exporting the SAM, SECURITY or SYSTEM hives, which is used to extract local credential hashes offline.
