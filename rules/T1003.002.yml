@@ -1,4 +1,4 @@
-title: Registry Hive Dump of SAM, SECURITY or SYSTEM via Reg.exe
+title: TEST
 id: ec004064-45ad-4eaa-b563-ec8901bb9028
 status: experimental
 description: Detects reg.exe saving or exporting the SAM, SECURITY or SYSTEM registry hives (the hive root, not a subkey), used to extract local account password hashes offline.
